@@ -9,12 +9,15 @@ library(stringr)
 library(randomForestExplainer, lib.loc = "/opt/r/R/x86_64-pc-linux-gnu-library/4.4")
 
 # Define the parameters: These are user-defined variables
-time_series_name  <- "TS-tiles_020023-020024_2y_2022-08-01_2024-07-31_first-samples-V4_2026-05-22_17h33m.rds"
+time_series_name <- "TS-68-tiles_2y_2023-08-01_2025-08-13_eco-3-mt-48d_2026-07-29_14h00m.rds"
 
-# Extract the tiles and date of the string separated by "_"
-tiles      <- str_split(str_extract(time_series_name, "(?<=tiles_)[^_]+"), "-")[[1]]
-start_date <- stringr::str_split_i(time_series_name, "_", 4)
-end_date   <- stringr::str_split_i(time_series_name, "_", 5)
+# Extract the date of the string separated by "_"
+start_date  <- stringr::str_split_i(time_series_name, "_", 3)
+end_date    <- stringr::str_split_i(time_series_name, "_", 4)
+
+# Calculate the number of years in the training cube
+no.years    <- paste0(floor(lubridate::year(end_date) - lubridate::year(start_date)), "y")
+no.tiles    <- paste0(stringr::str_split_i(time_series_name, "-", 2), "t")
 
 # Function to read class names and their colors::IMPORTANT
 read_class_config <- function(config_file = "class_config.txt") {
@@ -66,55 +69,32 @@ read_class_config <- function(config_file = "class_config.txt") {
 }
 
 # Date and time of the start of processing
-date_process    <- format(Sys.Date(), "%Y-%m-%d_")
-time_process    <- format(Sys.time(), "%Hh%Mm", tz = "America/Sao_Paulo")
-process_version <- paste0(date_process, time_process)
+date_process      <- format(Sys.Date(), "%Y-%m-%d_")
+time_process      <- format(Sys.time(), "%Hh%Mm", tz = "America/Sao_Paulo")
+process_version   <- paste0(date_process, time_process)
 
 # File and folder paths
-time_series_path  <- file.path("data/rds/time_series", time_series_name)
+time_series_path  <- file.path("data/rds/time_series/", time_series_name)
 rds_path          <- "data/rds/"
-plots_path        <- "data/plots"
+plots_dir         <- "data/plots/model_rf"
 config_dir        <- ".."
 
 # Identifier to distinguish this model run from previous versions
-var <- stringr::str_split_i(time_series_name, "_", 6)
-
-# Plots organized by var
-plots_dir <- file.path(plots_path, var)
-dir.create(plots_dir, showWarnings = FALSE, recursive = TRUE)
+var <- stringr::str_split_i(time_series_name, "_", 5)
 
 # ============================================================
-# 1. Define and Load Data Cubes
+# 1. Cross-validation of training data
 # ============================================================
 
-# Step 1.1 -- Create a training cube from a collection
-cube <- sits_cube(
-  source      = "BDC",
-  collection  = "SENTINEL-2-16D",
-  bands       = c('B02', 'B03', 'B04', 'B05', 'B06', 'B07', 'B08', 'B8A', 'B11', 'B12', 'NDVI', 'NBR', 'EVI', 'CLOUD'),
-  tiles       = tiles,
-  start_date  = start_date,
-  end_date    = end_date,
-  progress    = TRUE)
-
-# Step 1.2 -- Calculate the number of years in the training cube
-no.years <- paste0(floor(lubridate::year(end_date) - lubridate::year(start_date)), "y")
-tiles_train <- paste(sort(tiles), collapse = "-")
-no.cubes <- paste0(length(cube$tile), "t")
-
-# ============================================================
-# 2. Cross-validation of training data
-# ============================================================
-
-# Step 2.1 -- Reading training samples
+# Step 1.1 -- Reading training samples
 train_samples <- readRDS(time_series_path)
 
-# Step 2.2 -- Load color palette from external config file
+# Step 1.2 -- Load color palette from external config file
 config     <- read_class_config(file.path(config_dir, "class_config.txt"))
 my_colors  <- config$my_colors
 my_colors  <- my_colors[names(my_colors) %in% unique(train_samples$label)]
 
-# Step 2.3 -- Using k-fold validation
+# Step 1.3 -- Using k-fold validation
 sits_kfold_validate_start <- Sys.time()
 rfor_validate <- sits_kfold_validate(
   samples = train_samples,
@@ -128,20 +108,19 @@ sprintf("SITS kfold_validate process duration (HH:MM): %02d:%02d",
         as.integer(sits_kfold_validate_time / 3600),
         as.integer((sits_kfold_validate_time %% 3600) / 60))
 
-# Step 2.3.1 -- Plot the confusion matrix
+# Step 1.3.1 -- Plot the confusion matrix
 plot(rfor_validate, type = "confusion_matrix")
 
-# Step 2.3.2 -- Plot the metrics by class
+# Step 1.3.2 -- Plot the metrics by class
 plot(rfor_validate, type = "metrics")
 
-# Step 2.4 -- Save confusion matrix plot
+# Step 1.4 -- Save confusion matrix plot
 g_cm <- plot(rfor_validate, type = "confusion_matrix")
 ggplot2::ggsave(
   filename = file.path(
     plots_dir,
     paste0(
-      "Kfold-confusion-matrix_",
-      tiles_train, "_",
+      "Kfold-confusion-matrix_", "_",
       start_date, "_", end_date, "_",
       var, "_",
       format(Sys.Date(), "%Y-%m-%d"),
@@ -155,14 +134,13 @@ ggplot2::ggsave(
   dpi = 200
 )
 
-# Step 2.4.1 -- Save metrics plot
+# Step 1.4.1 -- Save metrics plot
 g_metrics <- plot(rfor_validate, type = "metrics")
 ggplot2::ggsave(
   filename = file.path(
     plots_dir,
     paste0(
-      "Kfold-metrics_",
-      tiles_train, "_",
+      "Kfold-metrics_", "_",
       start_date, "_", end_date, "_",
       var, "_",
       format(Sys.Date(), "%Y-%m-%d"),
@@ -177,23 +155,22 @@ ggplot2::ggsave(
 )
 
 # ============================================================
-# 3. Training and saving model
+# 2. Training and saving model
 # ============================================================
 
-# Step 3.1 -- Set a seed of random number generator (RNG) for reproducibility
+# Step 2.1 -- Set a seed of random number generator (RNG) for reproducibility
 set.seed(88)
 
-# Step 3.2 -- Train the model
+# Step 2.2 -- Train the model
 rf_model <- sits_train(
   samples   = train_samples,
   ml_method = sits_rfor(num_trees = 100)
 )
 
-# Step 3.3 -- Save the ML model to a R file
+# Step 2.3 -- Save the ML model to a R file
 saveRDS(rf_model,
         paste0(rds_path, "model/random_forest/",
-               paste("rf-model", no.cubes,
-                     tiles_train, no.years,
+               paste("rf-model", no.tiles, no.years,
                      start_date, end_date,
                      var, process_version, sep = "_"),
                ".rds"))
@@ -201,14 +178,13 @@ saveRDS(rf_model,
 print("Model trained successfully!")
 
 # ============================================================
-# 4. Plotting Section
+# 3. Plotting Section
 # ============================================================
 
-# Step 4.1 -- Define the function to plot and save the most important variables of the model
+# Step 3.1 -- Define the function to plot and save the most important variables of the model
 save_rf_model_plot <- function(
     rf_model,
     plots_dir,
-    tiles,
     no.years,
     start_date,
     end_date,
@@ -226,10 +202,8 @@ save_rf_model_plot <- function(
   print(g)
   
   # Build file name
-  tiles_str <- paste(tiles, collapse = "-")
   file_name <- paste0(
     "RF-minimal-tree-depth",
-    "_", tiles_str,
     "_", no.years,
     "_", start_date,
     "_", end_date,
@@ -249,11 +223,10 @@ save_rf_model_plot <- function(
   invisible(full_path)
 }
 
-# Step 4.2 -- Run the function to plot and save the most important variables of the model
+# Step 3.2 -- Run the function to plot and save the most important variables of the model
 save_rf_model_plot(
   rf_model   = rf_model,
   plots_dir  = plots_dir,
-  tiles      = tiles,
   no.years   = no.years,
   start_date = start_date,
   end_date   = end_date,
@@ -261,14 +234,13 @@ save_rf_model_plot(
   width      = 1600,   # width in pixels
   height     = 1000,   # height in pixels
   res        = 200,    # DPI
-  scale      = 1       # increases all elements proportionally  
+  scale      = 1       # increases all elements proportionally
 )
 
-# Step 4.3 --  Define the function to plot and save Out of Box error by the number of trees
+# Step 3.3 --  Define the function to plot and save Out of Box error by the number of trees
 save_rf_oob_plot <- function(
     rf_model,
     plots_dir,
-    tiles,
     no.years,
     start_date,
     end_date,
@@ -298,7 +270,7 @@ save_rf_oob_plot <- function(
     ggplot2::geom_line(linewidth = 0.9) +
     ggplot2::labs(
       title    = "Out-of-Bag Error by Number of Trees",
-      subtitle = paste0(paste(tiles, collapse = ", "), " | ", start_date, " to ", end_date),
+      subtitle = paste0(var, ": ", start_date, " to ", end_date),
       x        = "Number of Trees (ntree)",
       y        = "OOB Error",
       color    = "Class"
@@ -313,10 +285,8 @@ save_rf_oob_plot <- function(
   print(g)
   
   # Build file name
-  tiles_str <- paste(tiles, collapse = "-")
   file_name <- paste0(
     "RF-oob-ntree-mde",
-    "_", tiles_str,
     "_", no.years,
     "_", start_date,
     "_", end_date,
@@ -336,11 +306,10 @@ save_rf_oob_plot <- function(
   invisible(full_path)
 }
 
-# Step 4.4 --  Define the function to plot and save Out of Box error by the number of trees
+# Step 3.4 --  Define the function to plot and save Out of Box error by the number of trees
 save_rf_oob_plot(
   rf_model   = rf_model,
   plots_dir  = plots_dir,
-  tiles      = tiles,
   no.years   = no.years,
   start_date = start_date,
   end_date   = end_date,
