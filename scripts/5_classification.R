@@ -1,5 +1,5 @@
 # ============================================================
-#  Classification of Vector Data Cube
+# Vector Data Cube Classification
 # ============================================================
 
 # Load required libraries
@@ -10,13 +10,16 @@ library(terra)
 library(RColorBrewer)
 
 # Define the parameters: These are user-defined variables
-model_name    <- "rf-model_2t_020023-020024_2y_2022-08-01_2024-07-31_first-samples-V4_2026-05-22_17h54m.rds"
-seg_version   <- "lsmm-snic-spac10-comp03-pad0-rectangular-2026-04-23"# SITS recognizes "underline" as a separator of information. Use only for this purpose.
-tile          <- "020024" # one tile per classification run
+tiles           <- c('020024')
+
+model_name      <- "tcnn-model_29t_pantanal_2y_2022-08-01_2024-07-11_46-D_2026-10-22_12h32m.rds"
+seg_version     <- "lsmm-snic-spac10-comp03-pad0-rectangular" #SITS recognizes the underscore (_) character as a separator.
+label_method    <- "mean"
+
 
 # Extract the date of the string separated by "_"
-start_date <- stringr::str_split_i(model_name, "_", 5)
-end_date   <- stringr::str_split_i(model_name, "_", 6)
+start_date     <- "2022-08-01"
+end_date       <- "2024-07-11"
 
 # File and folder paths 
 models <- c("rf"   = "random_forest",
@@ -25,201 +28,156 @@ models <- c("rf"   = "random_forest",
             "tcnn" = "temp_cnn",
             "rnet" = "res_net",
             "lstm" = "ltsm")
-model_type    <- stringr::str_split_i(model_name, "-", 1)
-model_path    <- file.path("data/rds/model", models[model_type], model_name)
-vector_path   <- "data/segments"
-class_path    <- "data/class/020024_test2"
-mixture_path  <- "data/raw/mixture_model"
+model_type   <- stringr::str_split_i(model_name, "-", 1)
+model_path   <- file.path("data/rds/model", models[model_type], model_name)
+vector_path  <- "data/segments"
+class_path   <- "data/class"
+plots_path   <- "data/plots/accuracy"
+log_path     <- "data/logs"
+n_cores      <- 16
+
+dir.create(log_path, recursive = TRUE, showWarnings = FALSE)
+log_file <- file.path(log_path, paste0("erros_classificacao_",
+                                       format(Sys.time(), "%Y-%m-%d_%Hh%Mm"),
+                                       ".txt"))
+
+sits_parallel(workers = n_cores)
 
 # Identifier to distinguish this model run from previous runs
-var <- stringr::str_split_i(model_name, "_", 7)
+var <- stringr::str_split_i(model_name, "_", 6)
 
-# ============================================================
-# 1. Define and Load Data Cubes
-# ============================================================
-
-# Step 1.1 -- Create a classification cube from a collection
-cube <- sits_cube(
-  source      = "BDC",
-  collection  = "SENTINEL-2-16D",
-  bands       = c('B02', 'B03', 'B04', 'B05', 'B06', 'B07', 'B08', 'B8A', 'B11', 'B12', 'NDVI', 'NBR', 'EVI', 'CLOUD'),
-  tiles       = tile,
-  start_date  = start_date,
-  end_date    = end_date,
-  progress    = TRUE)
-
-# Step 1.2 -- Extract tiles and duration from the cube (in years)
+# Cube duration in years (independent of the tile)
 no.years <- paste0(floor(lubridate::year(end_date) - lubridate::year(start_date)), "y")
 
-# Step 1.3 -- Retrieve Mixture Model Cube from a predefined repository
-mm_cube <- sits_cube(
-  source      = "BDC",
-  collection  = "SENTINEL-2-16D",
-  bands       = c("SOIL", "VEG", "WATER", "SOILO", "VEGO"),
-  tiles       = tile,
-  data_dir    = mixture_path,
-  start_date  = start_date,
-  end_date    = end_date,
-  progress    = TRUE)
-
-# Step 1.4 -- Merge the Classification Cube with Mixture Model Cube
-cube_merge_lsmm_class <- sits_merge(mm_cube, cube)
-
-# Step 1.5 -- Create a local segmented cube based on previous segmentation results
-local_segs_cube <- sits_cube(
-  source      = "BDC",
-  collection  = "SENTINEL-2-16D",
-  raster_cube = cube_merge_lsmm_class,
-  vector_dir  = vector_path,
-  vector_band = "segments",
-  version     = seg_version, 
-  parse_info  = c("satellite", "sensor","tile", "start_date", 
-                  "end_date", "band", "version"))
-
-# Step 1.6 -- Create output directory per tile
-tile_period_dir <- file.path(class_path, tile, "original_class")
-dir.create(tile_period_dir, recursive = TRUE, showWarnings = FALSE)
-
-# ============================================================
-# 2. Probability and Classification Mapping
-# ============================================================
-
-# Step 2.1 -- Retrieve the trained model
+# Load the model once (shared across all tiles)
 model <- readRDS(model_path)
 
-# Step 2.2 -- Define the version name of probability file
-version <- paste(model_type, no.years, var, sep = "-")
-
-# Step 2.3 -- Classify segments according to the probabilities and calculate the process duration
-sits_classify_start <- Sys.time()
-class_prob <- sits_classify(
-  data        = local_segs_cube,
-  ml_model    = model,
-  multicores  = 24,  # adapt to your computer CPU core availability
-  memsize     = 180, # adapt to your computer memory availability
-  output_dir  = tile_period_dir,
-  version     = version,
-  n_sam_pol   = 16, #  Number of time series per segment to be classified (integer, min = 10, max = 50)
-  verbose     = TRUE,
-  progress    = TRUE
-)
-sits_classify_end <- Sys.time()
-sits_classify_time <- as.numeric(sits_classify_end - sits_classify_start, units = "secs")
-sprintf("SITS classify process duration (HH:MM): %02d:%02d",
-        as.integer(sits_classify_time / 3600),
-        as.integer((sits_classify_time %% 3600) / 60))
-
-# Step 2.4 -- Reconstruct vector cube with classification probabilities 
-vector_cube <- sits_cube(
-  source      = "BDC",
-  collection  = "SENTINEL-2-16D",
-  raster_cube = cube_merge_lsmm_class,
-  vector_dir  = tile_period_dir,
-  vector_band = "probs",
-  version     = version, # do not use underline character
-  parse_info  = c("X1", "X2", "tile", "start_date", "end_date", "band", "version")
-)
-
-# Step 2.5 -- Generate Final Classified Map of Segments
-class_map <- sits_label_classification(
-  cube        = class_prob,
-  output_dir  = tile_period_dir,
-  version     = version,
-  multicores  = 24,  # adapt to your computer CPU core availability
-  memsize     = 180, # adapt to your computer memory availability
-  progress    = TRUE
-)
-
-print("Classification finished!")
-
 # ============================================================
-# 3. Uncertainty
+# 1. Helper function: logs errors to the log file and the console
 # ============================================================
 
-# Step 3.1 -- Define function to calculate entropy, rasterize and exclude .gpkg
-compute_uncertainty_raster <- function(
-    vector_cube,
-    tile_period_dir,
-    version,
-    multicores = 24,
-    memsize    = 180,
-    delete_gpkg = TRUE
-) {
-  
-  # Calculate uncertainty vector cube
-  uncertainty <- sits_uncertainty(
-    vector_cube,
-    type       = "entropy",
-    multicores = multicores,
-    memsize    = memsize,
-    output_dir = tile_period_dir,
-    version    = version,
-    progress   = TRUE
+log_erro <- function(tile, etapa, cond) {
+  msg <- sprintf(
+    "[%s] TILE: %s | ETAPA: %s | ERRO: %s\n",
+    format(Sys.time(), "%Y-%m-%d %H:%M:%S"), tile, etapa, conditionMessage(cond)
   )
-  
-  # List entropy .gpkg files and get the most recent one
-  uncertainty_files <- list.files(
-    path      = tile_period_dir,
-    pattern   = "entropy.*\\.gpkg$",
-    full.names = TRUE
-  )
-  uncertainty_file <- uncertainty_files[which.max(file.info(uncertainty_files)$mtime)]
-  
-  # Read the segment polygons file with entropy
-  uncertainty_polygons <- terra::vect(uncertainty_file)
-  
-  # Create a raster template based on uncertainty_polygons
-  raster_template <- terra::rast(
-    terra::ext(uncertainty_polygons),
-    res = terra::res(terra::rast(vector_cube$file_info[[1]]$path[1])),
-    crs = terra::crs(uncertainty_polygons)
-  )
-  
-  # Rasterize entropy values and scale to UINT16
-  uncertainty_raster       <- terra::rasterize(uncertainty_polygons, raster_template, field = "entropy")
-  uncertainty_raster_uint16 <- round(uncertainty_raster * 10000)
-  
-  # Plot
-  plot(
-    uncertainty_raster_uint16,
-    col     = grDevices::colorRampPalette(rev(RColorBrewer::brewer.pal(11, "Spectral")))(100),
-    maxcell = terra::ncell(uncertainty_raster_uint16),
-    main    = "Uncertainty Map - Full Resolution"
-  )
-  
-  # Save as .tif (UINT16, DEFLATE compressed)
-  tile_period_dir <- file.path(class_path, tile, "original_class")
-  
-  tif_path <- file.path(
-    tile_period_dir,
-    paste0(tools::file_path_sans_ext(basename(uncertainty_file)), ".tif")
-  )
-  
-  terra::writeRaster(
-    uncertainty_raster_uint16,
-    filename  = tif_path,
-    datatype  = "INT2U",
-    overwrite = TRUE,
-    gdal      = c("COMPRESS=DEFLATE", "PREDICTOR=2", "ZLEVEL=9"),
-    progress  = TRUE
-  )
-  
-  # Delete the source .gpkg files (optional)
-  if (delete_gpkg) {
-    removed <- file.remove(uncertainty_files)
-    message("Deleted .gpkg files: ", paste(uncertainty_files[removed], collapse = ", "))
-  }
-  
-  message("Uncertainty raster saved: ", tif_path)
-  invisible(tif_path)
+  cat(msg)
+  cat(msg, file = log_file, append = TRUE)
 }
 
-# Step 3.1 -- Run function to calculate entropy, rasterize and exclude .gpkg
-compute_uncertainty_raster(
-  vector_cube     = vector_cube,
-  tile_period_dir = class_path,
-  version         = version,
-  multicores      = 24, # adapt to your computer CPU core availability
-  memsize         = 180, # adapt to your computer CPU core availability
-  delete_gpkg     = TRUE  # Keep the .gpkg file if you want to inspect it beforehand
-)
+# ============================================================
+# 2. Loop: a complete classification for each tile
+# ============================================================
+
+resultados <- list()
+for (tile in tiles) {
+  
+  cat("\n==============================\n")
+  cat("Iniciando tile:", tile, "\n")
+  cat("==============================\n")
+  
+  # tryCatch wraps the entire tile pipeline.
+  # If any step (cube, segmentation, classification, or labeling)
+  # fails, it goes to the "error =" handler, logs the issue, and the for() loop continues to the next tile.
+  resultado_tile <- tryCatch({
+    
+    # --- 2.1 Raw tile cube ---
+    cube <- sits_cube(
+      source     = "BDC",
+      collection = "SENTINEL-2-16D",
+      bands      = c('B02', 'B03', 'B04', 'B05', 'B06', 'B07', 'B08', 'B8A',
+                     'B11', 'B12', 'NDVI', 'NBR', 'EVI', 'CLOUD'),
+      tiles      = tile,
+      start_date = start_date,
+      end_date   = end_date,
+      progress   = TRUE
+    )
+    
+    # --- 2.2 Local segmented cube (based on previous segmentation) ---
+    local_segs_cube <- sits_cube(
+      source      = "BDC",
+      collection  = "SENTINEL-2-16D",
+      raster_cube = cube,
+      vector_dir  = vector_path,
+      vector_band = "segments",
+      version     = seg_version,
+      parse_info  = c("satellite", "sensor", "tile", "start_date",
+                      "end_date", "band", "version", "X1")
+    )
+    
+    # --- 2.3 Tile output directory ---
+    tile_period_dir <- file.path(class_path, tile, "original_class",
+                                 models[model_type],
+                                 paste(no.years, var, sep = "-"))
+    dir.create(tile_period_dir, recursive = TRUE, showWarnings = FALSE)
+    
+    # --- 2.4 Probability file version ---
+    version <- paste(model_type, no.years, var, sep = "-")
+    
+    # --- 2.5 Seed for reproducibility ---
+    set.seed(88)
+    
+    cat("Classifing...")
+    # --- 2.6 Classification ---
+    class_prob <- sits_classify(
+      data       = local_segs_cube,
+      ml_model   = model,
+      multicores = n_cores,
+      memsize    = 120,
+      output_dir = tile_period_dir,
+      version    = version,
+      verbose    = TRUE,
+      progress   = TRUE
+    )
+    gc()
+    
+    cat("Labeling...")
+    # --- 2.7 Final labeling ---
+    class_map <- sits_label_classification(
+      cube         = class_prob,
+      output_dir   = tile_period_dir,
+      label_method = label_method,
+      version      = paste(version, label_method, sep = "-"),
+      multicores   = n_cores,
+      memsize      = 120,
+      max_cells_in_memory = 01e+09,
+      progress     = TRUE
+    )
+    cat("Tile", tile, "finalizada com sucesso!\n")
+    
+    # Clean up large objects before returning the status list,
+    # so the list() call stays the last (returned) expression.
+    rm(class_prob)
+    rm(class_map)
+    gc()
+    
+    list(status = "ok", tile = tile)
+    
+  }, error = function(e) {
+    log_erro(tile, "pipeline_completa", e)
+    
+    # Only remove objects that actually exist at the point of failure,
+    # so a partial pipeline doesn't throw a second error inside the handler.
+    if (exists("class_prob")) rm(class_prob)
+    if (exists("class_map"))  rm(class_map)
+    gc()
+    
+    list(status = "erro", tile = tile, mensagem = conditionMessage(e))
+  })
+  
+  # Store the result indexed by tile name, so the summary below can
+  # look tiles up by name.
+  resultados[[tile]] <- resultado_tile
+}
+
+status_vec <- vapply(resultados, function(x) x$status, character(1))
+cat("\n================ RESUMO FINAL ================\n")
+cat("Tiles processadas com sucesso:",
+    paste(names(status_vec[status_vec == "ok"]), collapse = ", "), "\n")
+cat("Tiles com erro:",
+    paste(names(status_vec[status_vec == "erro"]), collapse = ", "), "\n")
+if (any(status_vec == "erro")) {
+  cat("Detalhes dos erros disponíveis em:", log_file, "\n")
+}
+cat("================================================\n")
+print("Classificação de múltiplos tiles finalizada!")
